@@ -1,0 +1,94 @@
+name: Build vLLM image (nightly + PR #69444)
+
+# Builds ghcr.io/<owner>/vllm from the official vllm/vllm-openai nightly image of
+# NIGHTLY_SHA plus the Python files this branch changes on top of that commit.
+# No kernels are compiled; the nightly image already ships them (incl. sm_90).
+
+on:
+  push:
+    branches: [inkling2-kv-pr69444-nightly]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Upstream commit of the vllm/vllm-openai:nightly-<sha> image this branch is based on
+  NIGHTLY_SHA: 5a571ad7f7cbdfbd64085ec3302778e4de522409
+  IMAGE: ghcr.io/${{ github.repository_owner }}/vllm
+  TAG: inkling2-kv-pr69444
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Prepare overlay
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$NIGHTLY_SHA" HEAD \
+            || { echo "::error::Branch is not based on nightly $NIGHTLY_SHA"; exit 1; }
+
+          # Only package files can be overlaid; compiled sources need a full build.
+          bad=$(git diff --name-only "$NIGHTLY_SHA" HEAD \
+            | grep -Ev '^(vllm/|tests/|docs/|\.github/)' || true)
+          bad+=$(git diff --name-only "$NIGHTLY_SHA" HEAD -- '*.so' vllm/vllm-rs)
+          [ -z "$bad" ] || { echo "::error::Needs a full build:"; echo "$bad"; exit 1; }
+
+          ctx=$RUNNER_TEMP/ctx; mkdir -p "$ctx/overlay"
+          git diff --name-only --diff-filter=d "$NIGHTLY_SHA" HEAD -- vllm/ > "$ctx/changed.txt"
+          git diff --name-only --diff-filter=D "$NIGHTLY_SHA" HEAD -- vllm/ > "$ctx/deleted.txt"
+          : > "$ctx/base.sha256"
+          while read -r f; do
+            mkdir -p "$ctx/overlay/$(dirname "$f")" && cp "$f" "$ctx/overlay/$f"
+          done < "$ctx/changed.txt"
+          # Pin the image's original files so we only patch the exact base we expect.
+          cat "$ctx/changed.txt" "$ctx/deleted.txt" | while read -r f; do
+            if git cat-file -e "$NIGHTLY_SHA:$f" 2>/dev/null; then
+              echo "$(git show "$NIGHTLY_SHA:$f" | sha256sum | cut -d' ' -f1)  $f" >> "$ctx/base.sha256"
+            fi
+          done
+          cp .github/docker/pr-overlay.Dockerfile "$ctx/Dockerfile"
+          echo "Overlaying:"; cat "$ctx/changed.txt" "$ctx/deleted.txt"
+          echo "CTX=$ctx" >> "$GITHUB_ENV"
+          echo "SHORT=$(git rev-parse --short=10 HEAD)" >> "$GITHUB_ENV"
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          docker system prune -af
+          df -h /
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: ${{ env.CTX }}
+          build-args: BASE_IMAGE=vllm/vllm-openai:nightly-${{ env.NIGHTLY_SHA }}
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: |
+            ${{ env.IMAGE }}:${{ env.TAG }}
+            ${{ env.IMAGE }}:${{ env.TAG }}-${{ env.SHORT }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            ai.vllm.base.nightly=${{ env.NIGHTLY_SHA }}
